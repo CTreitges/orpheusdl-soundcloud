@@ -457,7 +457,14 @@ class ModuleInterface:
                     (CodecEnum.MP3, True): 0,  # HLS MP3 (less common, lower preference)
                 }
 
+                skipped_previews = 0
                 for i in track_data['media']['transcodings']:
+                    # A snipped transcoding is the 30 s preview SoundCloud serves
+                    # for Go+ tracks without Go+. Downloading it would save a
+                    # 30 s file as if it were the whole track.
+                    if i.get('snipped'):
+                        skipped_previews += 1
+                        continue
                     protocol = i['format']['protocol']
                     preset_string = i['preset']
                     preset_parts = preset_string.split('_')
@@ -530,6 +537,8 @@ class ModuleInterface:
                         # This case means the best found stream had quality 0 or less (e.g. only failed parsing or was encrypted)
                         if not final_is_encrypted_hls: # Don't overwrite specific DRM error
                             error = f"Best stream found (preset: {best_stream['preset']}) has zero or negative quality, or codec could not be parsed."
+                elif skipped_previews:
+                    error = "This is a SoundCloud Go+ track: without Go+ only a 30-second preview is available, so it was not downloaded."
                 else:
                     error = "No stream transcodings found or none were usable."
             else:

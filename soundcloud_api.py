@@ -1,3 +1,5 @@
+import re
+
 from utils.utils import create_requests_session
 
 
@@ -20,15 +22,44 @@ class SoundCloudWebAPI:
             headers['Authorization'] = f'OAuth {self.access_token}'
         return headers
 
+    def _refresh_client_id(self):
+        """Replace a stale built-in client id with the one soundcloud.com uses now.
+
+        The id below is fixed; once SoundCloud rotates it, every call without a
+        token answers 401. Like yt-dlp, read the current one from the web
+        player's scripts. Tried once per session, so a real 401 cannot loop.
+        """
+        if getattr(self, '_client_id_refreshed', False):
+            return False
+        self._client_id_refreshed = True
+        try:
+            page = self.s.get('https://soundcloud.com/', headers=self._headers()).text
+            scripts = re.findall(r'<script[^>]+src="(https://[^"]+\.sndcdn\.com/[^"]+\.js)"', page)
+            for src in reversed(scripts):  # the id sits in one of the last bundles
+                match = re.search(r'client_id\s*:\s*"([0-9a-zA-Z]{32})"', self.s.get(src, headers=self._headers()).text)
+                if match:
+                    self.client_id = match.group(1)
+                    return True
+        except Exception:
+            return False
+        return False
+
     def _get(self, url, params=None):
         params = params if params is not None else {}
-        if 'client_id' not in params:
+        explicit_client_id = 'client_id' in params
+        if not explicit_client_id:
             params['client_id'] = self.client_id
         headers = self._headers()
         if url.startswith('http://') or url.startswith('https://'):
             r = self.s.get(url, headers=headers)
         else:
             r = self.s.get(f'{self.api_base}{url}', params=params, headers=headers)
+        if r.status_code == 401 and not self.access_token and not explicit_client_id and self._refresh_client_id():
+            params['client_id'] = self.client_id
+            if url.startswith('http://') or url.startswith('https://'):
+                r = self.s.get(url, headers=headers)
+            else:
+                r = self.s.get(f'{self.api_base}{url}', params=params, headers=headers)
         if r.status_code not in [200, 201, 202]:
             if r.status_code == 403:
                 raise self.exception("This track is not available (e.g. restricted in your country or disabled for API access).")
