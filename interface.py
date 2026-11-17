@@ -32,6 +32,15 @@ module_information = ModuleInformation(
 
 STALL_LIMIT = 60  # seconds in which ffmpeg writes nothing
 
+# ffmpeg leaves out what it cannot load or may not open and still ends with 0. These messages say so.
+# 'Failed to open segment' alone is only one failed try, ffmpeg asks again by itself.
+LEFT_OUT = (
+    b'too many times, skipping',  # a part, ffmpeg 9
+    b'not on whitelist',          # a part or section it may not open, also older ffmpeg
+    b'initialization section',    # the start section of the following parts
+    b'Stream ends prematurely',   # the connection closed in the middle of a part, it is not loaded again
+)
+
 
 def communicate_while_growing(process, path):
     """process.communicate(), but ends ffmpeg when its output file stops growing.
@@ -333,9 +342,7 @@ class ModuleInterface:
                 stderr_output = self.websession.clean(err.decode('utf8', errors='ignore'), keep_end=True) if err else "No stderr from process"
                 if process.returncode != 0:
                     raise self.exception(f"HLS_DOWNLOAD_FFMPEG_ERROR: FFmpeg process failed (RC: {process.returncode}). Stderr: {stderr_output}")
-                # ffmpeg leaves out a part it cannot load or may not open and still ends with 0.
-                # 'Failed to open segment' alone is only one failed try, ffmpeg asks again by itself.
-                if err and b'too many times, skipping' in err:
+                if err and any(message in err for message in LEFT_OUT):
                     raise self.exception(f"HLS_INCOMPLETE: A part of the track could not be loaded, the file would be incomplete. Stderr: {stderr_output}")
 
             except _get_ffmpeg().Error as e:
@@ -446,6 +453,7 @@ class ModuleInterface:
         if not track_data or not track_data.get('media', {}).get('transcodings'):
             track_data = self.websession._get('tracks/' + str(track_id))
         metadata = track_data.get('publisher_metadata') or {}
+        user = track_data.get('user') or {}
 
         file_url, download_url, final_codec, error = None, None, CodecEnum.AAC, None
         final_is_hls_stream = False
@@ -487,7 +495,14 @@ class ModuleInterface:
                     (CodecEnum.MP3, True): 0,  # HLS MP3 (less common, lower preference)
                 }
 
+                skipped_previews = 0
                 for i in track_data['media']['transcodings']:
+                    # A snipped transcoding is the 30 s preview SoundCloud serves
+                    # for Go+ tracks without Go+. Downloading it would save a
+                    # 30 s file as if it were the whole track.
+                    if i.get('snipped'):
+                        skipped_previews += 1
+                        continue
                     protocol = i['format']['protocol']
                     preset_string = i['preset']
                     preset_parts = preset_string.split('_')
@@ -560,6 +575,8 @@ class ModuleInterface:
                         # This case means the best found stream had quality 0 or less (e.g. only failed parsing or was encrypted)
                         if not final_is_encrypted_hls: # Don't overwrite specific DRM error
                             error = f"Best stream found (preset: {best_stream['preset']}) has zero or negative quality, or codec could not be parsed."
+                elif skipped_previews:
+                    error = "This is a SoundCloud Go+ track: without Go+ only a 30-second preview is available, so it was not downloaded."
                 else:
                     error = "No stream transcodings found or none were usable."
             else:
@@ -573,15 +590,15 @@ class ModuleInterface:
                 duration_sec = int(track_data['duration']) // 1000  # SoundCloud duration is in ms
             except (TypeError, ValueError):
                 pass
-        artists_list = self.artists_split(metadata['artist'] if metadata.get('artist') else track_data['user']['username'])
+        artists_list = self.artists_split(metadata.get('artist') or user.get('username') or 'Unknown Artist')
         
         return TrackInfo(
             id = str(track_id),
-            name = strip_artist_prefix(track_data['title'], [metadata.get('artist'), track_data['user'].get('username')]),
+            name = strip_artist_prefix(track_data['title'], [metadata.get('artist'), user.get('username')]),
             album = metadata.get('album_title'),
             album_id = '',
             artists = artists_list,
-            artist_id = '' if 'artist' in metadata else track_data['user']['permalink'],
+            artist_id = '' if 'artist' in metadata else user.get('permalink', ''),
             download_extra_kwargs = {
                 'track_url': file_url, 
                 'download_url': download_url, 
@@ -594,7 +611,7 @@ class ModuleInterface:
             sample_rate = 48 if final_codec == CodecEnum.AAC else 44.1,
             release_year = self.get_release_year(track_data),
             duration = duration_sec,
-            cover_url = self.artwork_url_format(track_data.get('artwork_url') or track_data['user']['avatar_url']),
+            cover_url = self.artwork_url_format(track_data.get('artwork_url') or user.get('avatar_url')),
             explicit = metadata.get('explicit'),
             error = error,
             tags =  Tags(
@@ -655,11 +672,16 @@ class ModuleInterface:
         playlist_data = data.get(playlist_id) or data.get(int(playlist_id) if str(playlist_id).isdigit() else playlist_id)
         if not playlist_data:
             raise KeyError(f"Playlist ID {playlist_id} not found in provided data")
+        track_count = playlist_data.get('track_count') or 0
+        if track_count and not playlist_data.get('tracks'):
+            # The playlist sync of the core would take every file for removed from the playlist.
+            raise self.exception(f"SoundCloud sent the playlist without its {track_count} tracks. Please try again later.")
         playlist_tracks = self.websession.get_tracks_from_tracklist(playlist_data['tracks'], playlist_data.get('title'))
         return PlaylistInfo(
             name = playlist_data['title'],
             creator = playlist_data['user']['username'],
             creator_id = playlist_data['user']['permalink'],
+            num_tracks_from_api = track_count or None,  # the core reports and checks lists that are too short
             cover_url = self.artwork_url_format(playlist_data['artwork_url']),
             duration = playlist_data.get('duration') // 1000 if playlist_data.get('duration') else None,
             release_year = self.get_release_year(playlist_data),

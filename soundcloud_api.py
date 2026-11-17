@@ -1,12 +1,21 @@
 import re
 
 import requests
+from urllib3.exceptions import HTTPError
 from urllib3.util import parse_url
+from urllib3.util.retry import Retry
 
 from utils.utils import create_requests_session
 
 
 TIMEOUT = (10, 30)  # seconds to connect, seconds without any data
+MAX_PAUSE = 60  # seconds, if the server asks for a pause before the next try
+
+
+class ShortPauses(Retry):
+    def get_retry_after(self, response):
+        seconds = super().get_retry_after(response)
+        return min(seconds, MAX_PAUSE) if seconds else seconds
 
 
 def is_soundcloud_url(url):
@@ -19,8 +28,8 @@ def is_soundcloud_url(url):
 
 
 def bare_token(token):
-    """The token as copied from the browser, without 'OAuth ', quotes and line ends: they break the header, and the error would quote the token."""
-    token = re.sub(r'(?i)^oauth\s+', '', (token or '').strip(' \t\r\n"\''))
+    """The token as copied from the browser, without 'Authorization: OAuth ', quotes and line ends: they break the header, and the error would quote the token."""
+    token = re.sub(r'(?i)^([\s"\']+|authorization\s*["\']?\s*:|(oauth|bearer)\s)+', '', token or '')
     return ''.join(c for c in token if c.isprintable() and c not in ' "\'')
 
 
@@ -33,7 +42,9 @@ class SoundCloudWebAPI:
         self.s = create_requests_session()
         # The core repeats every request up to 10 times, that would be 5 minutes for a silent server.
         for adapter in self.s.adapters.values():
-            adapter.max_retries = adapter.max_retries.new(connect=2, read=2)
+            retries = ShortPauses()
+            retries.__dict__.update(adapter.max_retries.new(connect=2, read=2).__dict__)
+            adapter.max_retries = retries
 
 
     def clean(self, text, limit=300, keep_end=False):
@@ -58,7 +69,7 @@ class SoundCloudWebAPI:
         On a redirect to another host or to http, `requests` drops the token by itself."""
         try:
             return self.s.request(method, url, timeout=TIMEOUT, **kwargs)
-        except requests.RequestException as e:
+        except (requests.RequestException, HTTPError, ValueError) as e:  # the last two for broken addresses
             raise self.exception(f'Request failed: {self.clean(e)}') from None
 
     def _headers(self, url):
@@ -70,22 +81,51 @@ class SoundCloudWebAPI:
         headers.update(self.auth_header(url))
         return headers
 
+    def _refresh_client_id(self):
+        """Replace a stale built-in client id with the one soundcloud.com uses now.
+
+        The built-in id is fixed; once SoundCloud rotates it, every call without a
+        token answers 401. Like yt-dlp, read the current one from the web
+        player's scripts. Tried once per session, so a real 401 cannot loop.
+        """
+        if getattr(self, '_client_id_refreshed', False):
+            return False
+        self._client_id_refreshed = True
+        try:
+            page = self._request('GET', 'https://soundcloud.com/', headers=self._headers('https://soundcloud.com/')).text
+            scripts = re.findall(r'<script[^>]+src="(https://[^"]+\.sndcdn\.com/[^"]+\.js)"', page)
+            for src in reversed(scripts):  # the id sits in one of the last bundles
+                match = re.search(r'client_id\s*:\s*"([0-9a-zA-Z]{32})"', self._request('GET', src, headers=self._headers(src)).text)
+                if match:
+                    self.client_id = match.group(1)
+                    return True
+        except Exception:
+            return False
+        return False
+
     def _get(self, url, params=None):
         params = params if params is not None else {}
-        if 'client_id' not in params:
+        own_client_id = 'client_id' not in params
+        if own_client_id:
             params['client_id'] = self.client_id
         if url.startswith('http://') or url.startswith('https://'):
             r = self._request('GET', url, headers=self._headers(url))
         else:
             url = f'{self.api_base}{url}'
             r = self._request('GET', url, params=params, headers=self._headers(url))
+            if r.status_code == 401 and own_client_id and not self.access_token and self._refresh_client_id():
+                params['client_id'] = self.client_id
+                r = self._request('GET', url, params=params, headers=self._headers(url))
         if r.status_code not in [200, 201, 202]:
             if r.status_code == 403:
                 raise self.exception("This track is not available (e.g. restricted in your country or disabled for API access).")
             if r.status_code == 401:
                 raise self.exception(f"Unauthorized (401). This usually means the SoundCloud access token or public client ID is invalid or expired. Response: {self.clean(r.text)}")
             raise self.exception(f'{r.status_code!s}: {self.clean(r.text)}')
-        return r.json()
+        try:
+            return r.json()
+        except ValueError:
+            raise self.exception(f'SoundCloud sent an unreadable answer: {self.clean(r.text)}') from None
 
     def get_content_type(self, url):
         return self._request('HEAD', url, allow_redirects=False).headers.get('Content-Type', '')

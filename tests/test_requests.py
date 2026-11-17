@@ -102,7 +102,8 @@ def test_a_token_at_the_cut_is_not_left_in_part(web):
     assert TOKEN[:8] not in str(error.value)
 
 
-@pytest.mark.parametrize("typed", [f"OAuth {TOKEN}\n", f'"{TOKEN}"\n', f"{TOKEN} ", f"'OAuth  {TOKEN}'", f"\u200b{TOKEN}\r\n"])
+@pytest.mark.parametrize("typed", [f"OAuth {TOKEN}\n", f'"{TOKEN}"\n', f"{TOKEN} ", f"'OAuth  {TOKEN}'", f"\u200b{TOKEN}\r\n",
+                                   f"Bearer {TOKEN}", f"Authorization: OAuth {TOKEN}", f'"Authorization": "OAuth {TOKEN}"'])
 def test_untidy_token_works_and_is_not_shown(web, typed):
     api = SoundCloudWebAPI(typed, ApiError)
     api.s = web.s
@@ -280,6 +281,18 @@ def test_part_left_out_is_an_error(module, monkeypatch):
         _hls(module, monkeypatch, stderr=stderr)
 
 
+@pytest.mark.parametrize("stderr", [
+    # texts of ffmpeg 9.0.2, it still ends with 0 and writes a file that is too short
+    b"[in#0/hls @ 1] Failed to open an initialization section in playlist 0",
+    b"[http @ 1] Stream ends prematurely at 17777, should be 35554",
+    # older ffmpeg, without the line "too many times, skipping"
+    b"[hls @ 1] Protocol 'file' not on whitelist 'https,tls,tcp,crypto'!\n[hls @ 1] Failed to open segment 1 of playlist 0",
+])
+def test_other_losses_are_an_error_too(module, monkeypatch, tmp_path, stderr):
+    with pytest.raises(ApiError, match="incomplete"):
+        _hls(module, monkeypatch, stderr=stderr)
+
+
 @pytest.mark.parametrize("script, stalled", [
     # writes, then hangs like ffmpeg on a silent server
     ("import sys, time; f = open(sys.argv[1], 'wb'); f.write(b'x'); f.flush(); time.sleep(20)", True),
@@ -319,6 +332,8 @@ def test_silent_ffmpeg_is_ended_a_slow_one_is_not(module, monkeypatch, tmp_path,
 @pytest.mark.parametrize("stderr", [
     b"[in#0/hls @ 1] Error during demuxing: I/O error",  # the playlist came without a Content-Length
     b"[in#0/hls @ 1] Failed to open segment 3 of playlist 0",  # the next try worked
+    b"[in#0/hls @ 1] keepalive request failed for 'https://cdn.example/init2.mp4' with error: 'Server returned 5XX' when opening url, "
+    b"retrying with new connection\n[mov,mp4,m4a,3gp,3g2,mj2 @ 1] Found duplicated MOOV Atom. Skipped it",  # so did this one
 ])
 def test_harmless_ffmpeg_message_is_no_error(module, monkeypatch, stderr):
     """ffmpeg 9.0.2 writes these for complete files."""
@@ -333,3 +348,31 @@ def test_ffmpeg_error_is_cleaned_and_keeps_its_end(module, monkeypatch):
     text = str(error.value)
     assert text.endswith("I/O error") and text.isprintable() and len(text) < 600
     assert "SignedPart" not in text
+
+
+# --- 5. broken answers and long pauses ---------------------------------------
+
+@pytest.mark.parametrize("body", ["<html>maintenance</html>", "", "{"])
+def test_unreadable_answer_is_an_error_of_the_module(web, body):
+    web.fake.answers[API + "tracks/1"] = (200, {}, body)
+    with pytest.raises(ApiError, match="unreadable answer"):
+        web._get("tracks/1")
+
+
+@pytest.mark.parametrize("url", ["https://[broken/", "https://", "https://a..b\u2026.example:99999/", "https://" + "x" * 70 + ".example/"])
+def test_broken_address_is_an_error_of_the_module(url):
+    api = SoundCloudWebAPI(TOKEN, ApiError)
+    with pytest.raises(ApiError, match="Request failed"):
+        api._get(url)
+
+
+@pytest.mark.parametrize("asked, waits", [("21600", 60), ("5", 5), (None, None)])
+def test_server_cannot_ask_for_a_pause_of_hours(web, asked, waits):
+    api = SoundCloudWebAPI(TOKEN, ApiError)
+    response = types.SimpleNamespace(headers={"Retry-After": asked} if asked else {})
+    for address in ("https://a.example/", "http://a.example/"):
+        policy = api.s.get_adapter(address).max_retries
+        assert policy.get_retry_after(response) == waits
+        # also after the first try, which makes a new policy
+        assert policy.increment("GET", "/", response=types.SimpleNamespace(status=503, get_redirect_location=lambda: None)
+                                ).get_retry_after(response) == waits
