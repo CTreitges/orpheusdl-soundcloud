@@ -68,6 +68,33 @@ def test_missing_track_stays_in_the_playlist_and_fails_alone(module):
     assert module.get_track_info(3, None, None, **info.track_extra_kwargs).tags.track_number == 3
 
 
+def _playlist(**changes):
+    return {"title": "My list", "user": _track(1)["user"], "artwork_url": None, "created_at": "2026-01-02",
+            "tracks": [_track(1), _track(2)], "track_count": 2, **changes}
+
+
+def test_empty_playlist_answer_is_an_error(module):
+    """The playlist sync of the core would delete every file."""
+    for tracks in ([], None):
+        with pytest.raises(ApiError, match="without its 3 tracks"):
+            module.get_playlist_info(9, {9: _playlist(tracks=tracks, track_count=3)})
+
+
+def test_core_learns_how_many_tracks_there_should_be(module):
+    """Fewer tracks than announced is no error: SoundCloud may count tracks it does not show."""
+    info = module.get_playlist_info(9, {9: _playlist(track_count=5)})
+    assert (info.tracks, info.num_tracks_from_api) == ([1, 2], 5)
+    assert module.get_playlist_info(9, {9: _playlist(tracks=[], track_count=0)}).num_tracks_from_api is None
+
+
+def test_track_without_a_user_is_loaded(module):
+    track = dict(_track(1, artist="Artist"), user=None, artwork_url="https://example.org/a-large.jpg")
+    info = module.get_track_info(1, None, None, data={1: track})
+    assert (info.name, info.artists, info.error) == ("Song", ["Artist"], None)
+    track["publisher_metadata"] = None
+    assert module.get_track_info(1, None, None, data={1: track}).artists == ["Unknown Artist"]
+
+
 def test_complete_playlist_reports_nothing(api, capsys):
     api.answers["tracks?2"] = [_track(2)]
     assert list(api.get_tracks_from_tracklist([_track(1), {"id": 2}])) == [1, 2]
