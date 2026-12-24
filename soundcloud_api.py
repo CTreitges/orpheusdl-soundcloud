@@ -1,41 +1,94 @@
+import re
+
+import requests
+from urllib3.util import parse_url
+
 from utils.utils import create_requests_session
+
+
+TIMEOUT = (10, 30)  # seconds to connect, seconds without any data
+
+
+def is_soundcloud_url(url):
+    """Encrypted and on soundcloud.com or a subdomain. Uses the parser of `requests`, so both see the same host."""
+    try:
+        parts = parse_url(url)
+    except ValueError:
+        return False
+    return parts.scheme == 'https' and parts.port in (None, 443) and bool(re.fullmatch(r'([a-z0-9-]+\.)*soundcloud\.com', parts.host or ''))
+
+
+def bare_token(token):
+    """The token as copied from the browser, without 'OAuth ', quotes and line ends: they break the header, and the error would quote the token."""
+    token = re.sub(r'(?i)^oauth\s+', '', (token or '').strip(' \t\r\n"\''))
+    return ''.join(c for c in token if c.isprintable() and c not in ' "\'')
 
 
 class SoundCloudWebAPI:
     def __init__(self, access_token, exception):
         self.api_base = 'https://api-v2.soundcloud.com/'
-        self.access_token = access_token
+        self.access_token = bare_token(access_token)
         self.exception = exception
         self.client_id = 'WU4bVxk5Df0g5JC8ULzW77Ry7OM10Lyj'
         self.s = create_requests_session()
+        # The core repeats every request up to 10 times, that would be 5 minutes for a silent server.
+        for adapter in self.s.adapters.values():
+            adapter.max_retries = adapter.max_retries.new(connect=2, read=2)
 
 
-    def _headers(self):
+    def clean(self, text, limit=300, keep_end=False):
+        """Text from outside for a message: one line, short, without control characters and tokens."""
+        text = ''.join(c for c in ' '.join(str(text).split()) if c.isprintable())
+        if self.access_token:
+            text = text.replace(self.access_token, '***')
+        text = re.sub(r'(?i)\b(OAuth|Bearer)\s+[^\s"\']+', r'\1 ***', text)
+        text = re.sub(r'\beyJ[\w.-]+', '***', text)  # JWT, e.g. track_authorization
+        text = re.sub(r'\?[^\s"\'<>]+', '?***', text)  # signed addresses
+        if len(text) <= limit:
+            return text
+        return '...' + text[-limit:] if keep_end else text[:limit] + '...'
+
+    def auth_header(self, url):
+        """The login token, only for SoundCloud itself. File servers get signed addresses and do not need it."""
+        return {'Authorization': f'OAuth {self.access_token}'} if self.access_token and is_soundcloud_url(url) else {}
+
+    def _request(self, method, url, **kwargs):
+        """Every request of the module goes through here (files are loaded by the core or ffmpeg): with a time limit and an error text without tokens.
+
+        On a redirect to another host or to http, `requests` drops the token by itself."""
+        try:
+            return self.s.request(method, url, timeout=TIMEOUT, **kwargs)
+        except requests.RequestException as e:
+            raise self.exception(f'Request failed: {self.clean(e)}') from None
+
+    def _headers(self, url):
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.132 Safari/537.36',
             'Origin': 'https://soundcloud.com',
             'Referer': 'https://soundcloud.com/'
         }
-        if self.access_token:
-            headers['Authorization'] = f'OAuth {self.access_token}'
+        headers.update(self.auth_header(url))
         return headers
 
     def _get(self, url, params=None):
         params = params if params is not None else {}
         if 'client_id' not in params:
             params['client_id'] = self.client_id
-        headers = self._headers()
         if url.startswith('http://') or url.startswith('https://'):
-            r = self.s.get(url, headers=headers)
+            r = self._request('GET', url, headers=self._headers(url))
         else:
-            r = self.s.get(f'{self.api_base}{url}', params=params, headers=headers)
+            url = f'{self.api_base}{url}'
+            r = self._request('GET', url, params=params, headers=self._headers(url))
         if r.status_code not in [200, 201, 202]:
             if r.status_code == 403:
                 raise self.exception("This track is not available (e.g. restricted in your country or disabled for API access).")
             if r.status_code == 401:
-                raise self.exception(f"Unauthorized (401). This usually means the SoundCloud access token or public client ID is invalid or expired. Response: {r.text}")
-            raise self.exception(f'{r.status_code!s}: {r.text}')
+                raise self.exception(f"Unauthorized (401). This usually means the SoundCloud access token or public client ID is invalid or expired. Response: {self.clean(r.text)}")
+            raise self.exception(f'{r.status_code!s}: {self.clean(r.text)}')
         return r.json()
+
+    def get_content_type(self, url):
+        return self._request('HEAD', url, allow_redirects=False).headers.get('Content-Type', '')
 
     def _get_collection_paginated(self, url, params=None, max_pages=50):
         """Fetch a paginated collection; handle both list response and dict with collection/next_href. Follow next_href until no more.
@@ -232,5 +285,5 @@ class SoundCloudWebAPI:
         # delete their files as removed from the playlist. The core reports each one as failed.
         missing = [i['id'] for i in track_data if 'streamable' not in i and i['id'] not in new_track_data]
         if missing:
-            print(f"[SoundCloud] {list_name or 'Track list'}: {len(missing)} of {len(track_data)} tracks are probably deleted or private.")
+            print(f"[SoundCloud] {self.clean(list_name or 'Track list')}: {len(missing)} of {len(track_data)} tracks are probably deleted or private.")
         return {i['id']: new_track_data.get(i['id'], i) for i in track_data}

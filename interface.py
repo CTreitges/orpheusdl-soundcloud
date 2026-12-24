@@ -9,7 +9,9 @@ def _get_ffmpeg():
         ffmpeg = _ffmpeg
     return ffmpeg
 
+import os
 import re
+import subprocess
 import concurrent.futures
 
 from utils.models import *
@@ -26,6 +28,25 @@ module_information = ModuleInformation(
     url_decoding = ManualEnum.manual,
     login_behaviour = ManualEnum.manual
 )
+
+
+STALL_LIMIT = 60  # seconds in which ffmpeg writes nothing
+
+
+def communicate_while_growing(process, path):
+    """process.communicate(), but ends ffmpeg when its output file stops growing.
+
+    ffmpeg's own time limit does not help: it leaves out the part it waited for and reports success."""
+    size = 0
+    while True:
+        try:
+            return process.communicate(timeout=STALL_LIMIT)
+        except subprocess.TimeoutExpired:
+            last_size, size = size, os.path.getsize(path) if os.path.exists(path) else 0
+            if size <= last_size:
+                process.kill()
+                process.communicate()
+                raise TimeoutError(f"No data for {STALL_LIMIT} seconds") from None
 
 
 def strip_artist_prefix(title, artists):
@@ -275,8 +296,6 @@ class ModuleInterface:
         
         is_hls = determined_is_hls
 
-        access_token = self.websession.access_token
-
         if is_hls:
             if not track_url:
                 raise self.exception("HLS stream URL not found in get_track_download (is_hls path)")
@@ -284,8 +303,8 @@ class ModuleInterface:
             m3u8_url_resolved = None
             try:
                 m3u8_url_resolved = self.websession.get_track_stream_link(track_url, track_authorization)
-                if not m3u8_url_resolved or not isinstance(m3u8_url_resolved, str) or not m3u8_url_resolved.startswith('http'):
-                    raise self.exception(f"HLS_INVALID_M3U8_URL: Resolved M3U8 URL is invalid: {m3u8_url_resolved}")
+                if not m3u8_url_resolved or not isinstance(m3u8_url_resolved, str) or not m3u8_url_resolved.startswith('https://'):
+                    raise self.exception(f"HLS_INVALID_M3U8_URL: Resolved M3U8 URL is invalid: {self.websession.clean(m3u8_url_resolved)}")
             except Exception as e:
                 raise self.exception(f"HLS_M3U8_RESOLUTION_ERROR: Failed to resolve M3U8 stream link: {e}")
 
@@ -296,27 +315,32 @@ class ModuleInterface:
                 # 'f': 'hls', # Usually auto-detected, can be omitted
                 'hide_banner': None,
                 'y': None, 
-                'headers': f'Authorization: OAuth {access_token}\r\n',
-                'protocol_whitelist': 'http,https,tls,tcp,file,crypto'
+                # No login token here: ffmpeg would send it to every server the playlist names.
+                # Without 'file' and 'http' a playlist cannot make ffmpeg read local files or plain http.
+                'protocol_whitelist': 'https,tls,tcp,crypto'
             }
             ffmpeg_output_options = {
                 'acodec': 'copy',
-                'loglevel': 'error' 
+                'flush_packets': 1, # write at once, so that a slow download is seen to grow
+                'loglevel': 'warning' # skipped parts are only a warning, see below
             }
 
             try:
                 _ffmpeg = _get_ffmpeg()
                 process = _ffmpeg.input(m3u8_url_resolved, **ffmpeg_input_options).output(output_location, **ffmpeg_output_options).run_async(pipe_stdout=True, pipe_stderr=True)
-                out, err = process.communicate()
+                out, err = communicate_while_growing(process, output_location)
 
+                stderr_output = self.websession.clean(err.decode('utf8', errors='ignore'), keep_end=True) if err else "No stderr from process"
                 if process.returncode != 0:
-                    silentremove(output_location)
-                    stderr_output = err.decode('utf8', errors='ignore') if err else "No stderr from process"
                     raise self.exception(f"HLS_DOWNLOAD_FFMPEG_ERROR: FFmpeg process failed (RC: {process.returncode}). Stderr: {stderr_output}")
+                # ffmpeg leaves out a part it cannot load or may not open and still ends with 0.
+                # 'Failed to open segment' alone is only one failed try, ffmpeg asks again by itself.
+                if err and b'too many times, skipping' in err:
+                    raise self.exception(f"HLS_INCOMPLETE: A part of the track could not be loaded, the file would be incomplete. Stderr: {stderr_output}")
 
             except _get_ffmpeg().Error as e:
                 silentremove(output_location)
-                stderr_log = e.stderr.decode('utf8', errors='ignore') if hasattr(e, 'stderr') and e.stderr else "No direct stderr from ffmpeg.Error object"
+                stderr_log = self.websession.clean(e.stderr.decode('utf8', errors='ignore'), keep_end=True) if hasattr(e, 'stderr') and e.stderr else "No direct stderr from ffmpeg.Error object"
                 raise self.exception(f"HLS_FFMPEG_LIB_ERROR: {stderr_log}. Original error: {e}")
             except Exception as e:
                 silentremove(output_location)
@@ -327,7 +351,6 @@ class ModuleInterface:
                 temp_file_path = output_location
             )
         
-        auth_header_non_hls = {"Authorization": f"OAuth {access_token}"}
         if not download_url: 
             resolved_stream_url = self.websession.get_track_stream_link(track_url, track_authorization)
         else:
@@ -335,7 +358,7 @@ class ModuleInterface:
 
         if codec == CodecEnum.AAC:
             extension = codec_data[codec].container.name
-            temp_location = download_to_temp(resolved_stream_url, auth_header_non_hls, extension)
+            temp_location = download_to_temp(resolved_stream_url, self.websession.auth_header(resolved_stream_url), extension)
             output_location = create_temp_filename() + '.' + extension
             try:
                 _get_ffmpeg().input(temp_location).output(output_location, acodec='copy', loglevel='error').run()
@@ -353,7 +376,7 @@ class ModuleInterface:
             return TrackDownloadInfo(
                 download_type = DownloadEnum.URL,
                 file_url = resolved_stream_url,
-                file_url_headers = auth_header_non_hls
+                file_url_headers = self.websession.auth_header(resolved_stream_url)
             )
 
 
@@ -438,13 +461,13 @@ class ModuleInterface:
                 error = "This is a SoundCloud Go+ premium track. Your account requires a Go+ subscription to stream or download it."
         elif track_data.get('downloadable') and track_data.get('has_downloads_left'):
             download_url = self.websession.get_track_download(track_id)
-            content_type_header = self.websession.s.head(download_url).headers.get('Content-Type', '')
+            content_type_header = self.websession.get_content_type(download_url)
             codec_str_part = content_type_header.split('/')[-1]
             codec_str = codec_str_part.replace('mpeg', 'mp3').replace('ogg', 'vorbis').upper()
             if codec_str in CodecEnum.__members__:
                 final_codec = CodecEnum[codec_str]
             else:
-                error = f"Unknown codec from direct download Content-Type: {content_type_header}"
+                error = f"Unknown codec from direct download Content-Type: {self.websession.clean(content_type_header)}"
                 final_codec = CodecEnum.AAC # Default
             final_is_hls_stream = False
             # For direct downloads, file_url is not used; download_url is primary.            
