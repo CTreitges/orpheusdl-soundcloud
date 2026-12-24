@@ -6,6 +6,7 @@ ORPHEUSDL_CORE points at a checkout of bascurtiz/OrpheusDL with its requirements
 
 import importlib.util
 import os
+import socket
 import sys
 from pathlib import Path
 
@@ -24,3 +25,14 @@ _spec = importlib.util.spec_from_file_location(
 _pkg = importlib.util.module_from_spec(_spec)
 sys.modules["soundcloud"] = _pkg
 _spec.loader.exec_module(_pkg)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Nothing may leave the machine, not even when a fix is missing."""
+    def local_only(host, *args, **kwargs):
+        assert host in ("127.0.0.1", "localhost"), f"real connection to {host}"
+        return getaddrinfo(host, *args, **kwargs)
+
+    getaddrinfo = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", local_only)

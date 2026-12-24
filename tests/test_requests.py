@@ -29,17 +29,6 @@ class ApiError(Exception):
     pass
 
 
-@pytest.fixture(autouse=True)
-def no_network(monkeypatch):
-    """Nothing may leave the machine, not even when a fix is missing."""
-    def local_only(host, *args, **kwargs):
-        assert host in ("127.0.0.1", "localhost"), f"real connection to {host}"
-        return getaddrinfo(host, *args, **kwargs)
-
-    getaddrinfo = socket.getaddrinfo
-    monkeypatch.setattr(socket, "getaddrinfo", local_only)
-
-
 class FakeAdapter(BaseAdapter):
     """Answers by address without the query: (status, headers, body) or an exception."""
 
@@ -82,6 +71,11 @@ def module(web, tmp_path, monkeypatch):
     names = (str(tmp_path / f"temp{n}") for n in itertools.count())
     monkeypatch.setattr(interface, "create_temp_filename", lambda: next(names))
     return module
+
+
+def test_no_test_reaches_the_network():
+    with pytest.raises(AssertionError, match="real connection to soundcloud.example"):
+        requests.get("https://soundcloud.example/", timeout=5)
 
 
 # --- 1. error texts ----------------------------------------------------------
