@@ -60,7 +60,7 @@ class SoundCloudWebAPI:
                 collection = resp
                 next_href = None
             elif isinstance(resp, dict):
-                collection = resp.get('collection', [])
+                collection = resp.get('collection') or []
                 next_href = resp.get('next_href')
             else:
                 collection = []
@@ -223,18 +223,14 @@ class SoundCloudWebAPI:
         return album_data, track_data
     
 
-    def get_tracks_from_tracklist(self, track_data): # WHY?! Only the web player's api-v2 needs this garbage, not api or api-mobile
+    def get_tracks_from_tracklist(self, track_data, list_name=''): # WHY?! Only the web player's api-v2 needs this garbage, not api or api-mobile
         tracks_to_get = [str(i['id']) for i in track_data if 'streamable' not in i]
         tracks_to_get_chunked = [tracks_to_get[i:i + 50] for i in range(0, len(tracks_to_get), 50)]
         new_track_data = {j['id']: j for j in sum([self._get('tracks', {'ids': ','.join(i)}) for i in tracks_to_get_chunked], [])}
-        tracks = {}
-        missing = 0
-        for i in track_data:
-            track = i if 'streamable' in i else new_track_data.get(i['id'])
-            if track:
-                tracks[i['id']] = track
-            else:
-                missing += 1  # deleted or private: SoundCloud leaves it out of the answer
+        # SoundCloud leaves deleted or private tracks out of the answer. They keep their stub from the
+        # list: dropping them would shift the track numbers, and the playlist sync of the core would
+        # delete their files as removed from the playlist. The core reports each one as failed.
+        missing = [i['id'] for i in track_data if 'streamable' not in i and i['id'] not in new_track_data]
         if missing:
-            print(f"[SoundCloud] {missing} of {len(track_data)} tracks are not available (deleted or private) and were skipped.")
-        return tracks
+            print(f"[SoundCloud] {list_name or 'Track list'}: {len(missing)} of {len(track_data)} tracks are probably deleted or private.")
+        return {i['id']: new_track_data.get(i['id'], i) for i in track_data}
