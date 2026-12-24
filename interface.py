@@ -28,6 +28,13 @@ module_information = ModuleInformation(
 )
 
 
+def strip_artist_prefix(title, artists):
+    """'Artist - Song - Live' -> 'Song - Live'. Any other text before ' - ' belongs to the title."""
+    prefix, separator, rest = title.partition(' - ')
+    known = {a.strip().casefold() for a in artists if a}
+    return rest.strip() if separator and rest.strip() and prefix.strip().casefold() in known else title
+
+
 class ModuleInterface:
     def __init__(self, module_controller: ModuleController):
         self.exception = module_controller.module_error
@@ -547,7 +554,7 @@ class ModuleInterface:
         
         return TrackInfo(
             id = str(track_id),
-            name = track_data['title'].split(' - ')[1] if ' - ' in track_data['title'] else track_data['title'],
+            name = strip_artist_prefix(track_data['title'], [metadata.get('artist'), track_data['user'].get('username')]),
             album = metadata.get('album_title'),
             album_id = '',
             artists = artists_list,
@@ -608,7 +615,7 @@ class ModuleInterface:
         if not playlist_data:
             return None
 
-        playlist_tracks = self.websession.get_tracks_from_tracklist(playlist_data['tracks']) if playlist_data.get('tracks') else {}
+        playlist_tracks = self.websession.get_tracks_from_tracklist(playlist_data['tracks'], playlist_data.get('title')) if playlist_data.get('tracks') else {}
         return AlbumInfo(
             name = playlist_data.get('title', 'Unknown Album'),
             artist = playlist_data.get('user', {}).get('username') or 'Unknown Artist',
@@ -625,7 +632,7 @@ class ModuleInterface:
         playlist_data = data.get(playlist_id) or data.get(int(playlist_id) if str(playlist_id).isdigit() else playlist_id)
         if not playlist_data:
             raise KeyError(f"Playlist ID {playlist_id} not found in provided data")
-        playlist_tracks = self.websession.get_tracks_from_tracklist(playlist_data['tracks'])
+        playlist_tracks = self.websession.get_tracks_from_tracklist(playlist_data['tracks'], playlist_data.get('title'))
         return PlaylistInfo(
             name = playlist_data['title'],
             creator = playlist_data['user']['username'],

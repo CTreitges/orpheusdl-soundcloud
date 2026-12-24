@@ -38,24 +38,29 @@ class SoundCloudWebAPI:
         return r.json()
 
     def _get_collection_paginated(self, url, params=None, max_pages=50):
-        """Fetch a paginated collection; handle both list response and dict with collection/next_href. Follow next_href until no more."""
+        """Fetch a paginated collection; handle both list response and dict with collection/next_href. Follow next_href until no more.
+
+        If a later page fails, the pages loaded so far are kept and the gap is reported."""
         params = params or {}
         all_items = []
         page_url = url
         page_params = params
         for _ in range(max_pages):
-            if page_url.startswith('http://') or page_url.startswith('https://'):
-                resp = self._get(page_url)
-                page_url = None
-                page_params = None
-            else:
-                resp = self._get(page_url, page_params)
-                page_url = None
+            try:
+                if page_url.startswith('http://') or page_url.startswith('https://'):
+                    resp = self._get(page_url)
+                else:
+                    resp = self._get(page_url, page_params)
+            except Exception as e:
+                if not all_items:
+                    raise
+                print(f"[SoundCloud] {url}: list is incomplete, only the first {len(all_items)} entries could be loaded: {e}")
+                break
             if isinstance(resp, list):
                 collection = resp
                 next_href = None
             elif isinstance(resp, dict):
-                collection = resp.get('collection', [])
+                collection = resp.get('collection') or []
                 next_href = resp.get('next_href')
             else:
                 collection = []
@@ -206,25 +211,26 @@ class SoundCloudWebAPI:
                 if fallback_items:
                     track_data = {i['id']: i for i in fallback_items if 'id' in i}
                     track_err = None
-                    # print(f"[SoundCloud] User uid={uid}: /tracks restricted, used fallback endpoints (recovered {len(track_data)} tracks).")
+                    print(f"[SoundCloud] User uid={uid}: full track list not available, using {len(track_data)} top and spotlight tracks instead.")
             except Exception:
                 pass
 
-        if not album_data and not track_data and (album_err or track_err):
-            if _is_restricted(album_err) or _is_restricted(track_err):
-                print(f"[SoundCloud] User uid={uid}: content not available (restricted or disabled for API).")
-            else:
-                err_parts = []
-                if album_err:
-                    err_parts.append(f"albums: {album_err}")
-                if track_err:
-                    err_parts.append(f"tracks: {track_err}")
-                print(f"[SoundCloud] get_user_albums_tracks(uid={uid}) failed: {'; '.join(err_parts)}")
+        # Report every part that failed, even if the other one worked.
+        for what, err in (('albums', album_err), ('tracks', track_err)):
+            if err:
+                reason = 'not available (restricted or disabled for API)' if _is_restricted(err) else f'failed: {err}'
+                print(f"[SoundCloud] User uid={uid}: {what} {reason}.")
         return album_data, track_data
     
 
-    def get_tracks_from_tracklist(self, track_data): # WHY?! Only the web player's api-v2 needs this garbage, not api or api-mobile
+    def get_tracks_from_tracklist(self, track_data, list_name=''): # WHY?! Only the web player's api-v2 needs this garbage, not api or api-mobile
         tracks_to_get = [str(i['id']) for i in track_data if 'streamable' not in i]
         tracks_to_get_chunked = [tracks_to_get[i:i + 50] for i in range(0, len(tracks_to_get), 50)]
         new_track_data = {j['id']: j for j in sum([self._get('tracks', {'ids': ','.join(i)}) for i in tracks_to_get_chunked], [])}
-        return {i['id']: (i if 'streamable' in i else new_track_data[i['id']]) for i in track_data}
+        # SoundCloud leaves deleted or private tracks out of the answer. They keep their stub from the
+        # list: dropping them would shift the track numbers, and the playlist sync of the core would
+        # delete their files as removed from the playlist. The core reports each one as failed.
+        missing = [i['id'] for i in track_data if 'streamable' not in i and i['id'] not in new_track_data]
+        if missing:
+            print(f"[SoundCloud] {list_name or 'Track list'}: {len(missing)} of {len(track_data)} tracks are probably deleted or private.")
+        return {i['id']: new_track_data.get(i['id'], i) for i in track_data}
