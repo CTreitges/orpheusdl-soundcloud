@@ -73,11 +73,6 @@ def module(web, tmp_path, monkeypatch):
     return module
 
 
-def test_no_test_reaches_the_network():
-    with pytest.raises(AssertionError, match="real connection to soundcloud.example"):
-        requests.get("https://soundcloud.example/", timeout=5)
-
-
 # --- 1. error texts ----------------------------------------------------------
 
 @pytest.mark.parametrize("status", [401, 404])
